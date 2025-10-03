@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Prayer Times with Phone Notifications</title>
+<style>
+  :root{
+    --bg:#0f1724; --card:#0b1220; --accent:#f59e0b; --muted:#94a3b8;
+    --white:#e6eef8;
+    font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;
+  }
+  body{ margin:0; min-height:100vh; background:linear-gradient(180deg,#081024 0%, #051025 100%); color:var(--white); display:flex; align-items:center; justify-content:center; padding:24px;}
+  .card{ width:100%; max-width:760px; background:linear-gradient(180deg,rgba(255,255,255,0.02), rgba(255,255,255,0.01)); padding:20px; border-radius:12px; box-shadow:0 8px 30px rgba(2,6,23,0.6); }
+  h1{ margin:0 0 8px; font-size:20px;}
+  p.lead{ margin:0 0 18px; color:var(--muted); }
+  .row{ display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+  .times{ display:grid; grid-template-columns:repeat(2,1fr); gap:10px; margin-top:14px; }
+  .timecell{ background:rgba(255,255,255,0.02); padding:12px; border-radius:8px; display:flex; justify-content:space-between; align-items:center; }
+  .timecell strong{ font-size:16px; }
+  .muted{ color:var(--muted); font-size:13px; }
+  button, select{ background:transparent; color:var(--white); border:1px solid rgba(255,255,255,0.06); padding:8px 10px; border-radius:8px; cursor:pointer; }
+  .controls{ display:flex; gap:10px; margin-top:12px; flex-wrap:wrap; }
+  label.switch{ display:flex; gap:8px; align-items:center; cursor:pointer; }
+  input[type="checkbox"]{ width:18px; height:18px; accent-color:var(--accent); }
+  .note{ margin-top:12px; font-size:13px; color:var(--muted); }
+  footer{ margin-top:14px; font-size:13px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; }
+  .status{ padding:6px 10px; border-radius:8px; background:rgba(255,255,255,0.02); border:1px dashed rgba(255,255,255,0.03); }
+  .btn-primary{ background:linear-gradient(90deg, #f59e0b, #f97316); border: none; color:#041025; font-weight:700; padding:10px 14px; }
+  @media (max-width:480px){ .times{ grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+  <div class="card" role="main">
+    <h1>Prayer Times & Phone Notifications</h1>
+    <p class="lead">This page calculates today's prayer times for your current location (via browser geolocation). Enable notifications to receive reminders for selected prayers while this page is open or running in a background tab.</p>
+
+    <div class="row">
+      <div>
+        <button id="getLocationBtn">Get Location & Calculate Times</button>
+      </div>
+      <div class="controls">
+        <button id="enableNotificationsBtn">Enable Notifications</button>
+        <button id="scheduleAllBtn" class="btn-primary">Schedule All Remaining Notifications</button>
+      </div>
+    </div>
+
+    <div id="timesContainer" class="times" aria-live="polite" style="display:none;margin-top:16px;"></div>
+
+    <div class="note">
+      <strong>Note:</strong> Notifications scheduled by this page will only fire while the page is open (or in a background tab). To receive notifications when the browser is closed or the device is restarted you must implement server push (Push API + Service Worker) with a backend. This file is a client-only demo.
+    </div>
+
+    <div style="margin-top:12px;">
+      <strong>Select prayers to notify:</strong>
+      <div id="checkboxes" style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px;"></div>
+    </div>
+
+    <footer>
+      <div class="status" id="status">Status: idle</div>
+      <div class="muted">Times are local to your device.</div>
+    </footer>
+  </div>
+
+<script>
+/*
+  Compact prayer times implementation adapted for client use.
+  Uses standard sun-position formulas (no external libs).
+  Author: adapted for this single-file demo.
+*/
+
+// ----- Utility functions -----
+function toRad(d){return d * Math.PI/180;}
+function toDeg(r){return r * 180/Math.PI;}
+function fixAngle(a){ return a - 360 * Math.floor(a/360); }
+function dayOfYear(d){ return Math.floor((Date.UTC(d.getFullYear(),d.getMonth(),d.getDate()) - Date.UTC(d.getFullYear(),0,0)) / 86400000); }
+
+// Solar position helpers
+function sunPosition(jd){ // jd = Julian day (for UT)
+  // Returns {declination, eqt} in degrees and minutes of time
+  const D = jd - 2451545.0;
+  const g = fixAngle(357.529 + 0.98560028 * D);
+  const q = fixAngle(280.459 + 0.98564736 * D);
+  const L = fixAngle(q + 1.915 * Math.sin(toRad(g)) + 0.020 * Math.sin(toRad(2*g)));
+  const e = 23.439 - 0.00000036 * D;
+  const RA = toDeg(Math.atan2(Math.cos(toRad(e)) * Math.sin(toRad(L)), Math.cos(toRad(L))))/15; // in hours
+  const decl = toDeg(Math.asin(Math.sin(toRad(e)) * Math.sin(toRad(L))));
+  const eqt = q/15 - RA; // in hours
+  return {declination: decl, eqt: eqt}; // eqt hours
+}
+
+function julianDate(date){
+  return (date/86400000) + 2440587.5;
+}
+
+// compute time for given angle (sun altitude) for given day and location
+function computeTimeForAngle(date, lat, lon, angle){
+  // date = Date object at local midnight (00:00 local)
+  // angle in degrees (negative for Fajr/Isha, 0 for sunrise/set)
+  // returns Date object local time
+  // We'll iterate to improve accuracy
+  // convert date to approximate midday UTC
+  const timezoneOffsetHours = -date.getTimezoneOffset()/60;
+  // compute UTC midday approximate
+  const midday = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 12, 0, 0, 0);
+  let jd = julianDate(midday) - (timezoneOffsetHours - lon/15)/24; // approximate UT
+  // initial guess: hour angle
+  for (let i=0;i<3;i++){
+    const sp = sunPosition(jd);
+    const decl = sp.declination;
+    // local sideral time
+    const D = jd - 2451545.0;
+    const GMST = fixAngle(280.46061837 + 360.98564736629 * D);
+    const LST = (GMST/15 + lon/15) * 15; // degrees
+    // compute hour angle for given altitude
+    const latRad = toRad(lat), decRad = toRad(decl);
+    const cosH = (Math.sin(toRad(angle)) - Math.sin(latRad)*Math.sin(decRad)) / (Math.cos(latRad)*Math.cos(decRad));
+    if (cosH < -1 || cosH > 1) {
+      // sun never reaches that altitude (e.g., polar day/night) -> return null
+      return null;
+    }
+    const H = toDeg(Math.acos(cosH)); // degrees
+    // compute time in UT: approximate time for sunrise/set: (L - RA +/- H)/15
+    // Use equation of time for correction
+    const eqt = sp.eqt; // hours
+    // compute approximate time (UTC)
+    // We want the time (in hours) when sun reaches angle: t = 12 + (sign)*H/15 - eqt - lon/15
+    // But we iterate with sign depending on whether angle is before/after midday
+    const isSunset = angle >= 0 ? true : false; // angle 0 -> sunrise/set, negative -> fajr/isha before/after
+    const tUTC = 12 + (isSunset ? H/15 : -H/15) - eqt - lon/15;
+    // convert tUTC into julian date
+    jd = Math.floor(jd - 0.5) + 0.5 + tUTC/24.0;
+  }
+  // convert final jd to local Date
+  const ms = (jd - 2440587.5) * 86400000;
+  const finalDateUTC = new Date(ms);
+  // convert UTC -> local
+  const tzOffset = finalDateUTC.getTimezoneOffset(); // in minutes
+  const local = new Date(finalDateUTC.getTime() - tzOffset*60000);
+  return local;
+}
+
+// Simple dhuhr and asr functions
+function computeDhuhr(date, lon){
+  // approximate solar noon using equation of time
+  const midday = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 12, 0, 0, 0);
+  const jd = julianDate(midday) - ( - date.getTimezoneOffset()/60 - lon/15)/24;
+  const sp = sunPosition(jd);
+  // solar noon UT hours = 12 - eqt - lon/15
+  const tz = -date.getTimezoneOffset()/60;
+  const noonUTC = 12 - sp.eqt - lon/15;
+  const noonDateUTC = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate(), 0,0,0,0));
+  // set to that UT hour
+  const resultUTC = new Date(noonDateUTC.getTime() + noonUTC*3600000);
+  // convert to local
+  const local = new Date(resultUTC.getTime() - resultUTC.getTimezoneOffset()*60000);
+  return local;
+}
+
+function computeAsr(date, lat, lon, factor){ // factor: 1 (Hanafi uses 2)
+  // Asr time when shadow length = factor * object height
+  // sun altitude for Asr: angle = -arccot(factor + tan(|lat - decl|))
+  // We'll compute decl at midday
+  const midday = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 12, 0, 0, 0);
+  const jd = julianDate(midday) - (-date.getTimezoneOffset()/60 - lon/15)/24;
+  const sp = sunPosition(jd);
+  const decl = sp.declination;
+  const latRad = toRad(lat), decRad = toRad(decl);
+  const angle = -toDeg(Math.atan(1 / (factor + Math.tan(Math.abs(latRad - decRad)))));
+  // compute time for this altitude (afternoon)
+  return computeTimeForAngle(date, lat, lon, angle);
+}
+
+// ----- Main flow -----
+const prayers = ["Fajr","Sunrise","Dhuhr","Asr","Maghrib","Isha"];
+let scheduledTimers = []; // store timeouts
+let chosen = {Fajr:true, Sunrise:false, Dhuhr:true, Asr:true, Maghrib:true, Isha:true};
+const timesContainer = document.getElementById('timesContainer');
+const checkboxes = document.getElementById('checkboxes');
+const statusEl = document.getElementById('status');
+
+function setStatus(s){
+  statusEl.textContent = "Status: " + s;
+}
+
+function showTimes(times){
+  timesContainer.innerHTML = "";
+  for (const p of prayers){
+    const t = times[p];
+    const timeStr = t ? t.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}) : '-';
+    const div = document.createElement('div');
+    div.className = 'timecell';
+    div.innerHTML = `<div><strong>${p}</strong><div class="muted">${timeStr}</div></div><div><input type="checkbox" data-prayer="${p}" ${chosen[p] ? 'checked':''}></div>`;
+    timesContainer.appendChild(div);
+  }
+  timesContainer.style.display = 'grid';
+  // attach checkbox events
+  checkboxes.innerHTML = '';
+  for (const p of prayers){
+    const id = 'chk_'+p;
+    const wrapper = document.createElement('label');
+    wrapper.className = 'switch muted';
+    wrapper.innerHTML = `<input id="${id}" type="checkbox" data-prayer="${p}" ${chosen[p] ? 'checked':''}><span>${p}</span>`;
+    checkboxes.appendChild(wrapper);
+    wrapper.querySelector('input').addEventListener('change', (e)=>{
+      chosen[p] = e.target.checked;
+      // sync with displayed list
+      const inputs = timesContainer.querySelectorAll('input[type="checkbox"]');
+      inputs.forEach(inp => { if(inp.dataset.prayer===p) inp.checked = e.target.checked; });
+    });
+  }
+  const inputs = timesContainer.querySelectorAll('input[type="checkbox"]');
+  inputs.forEach(inp=>{
+    inp.addEventListener('change', (e)=>{
+      const p = e.target.dataset.prayer;
+      chosen[p] = e.target.checked;
+      // sync small controls
+      const big = document.querySelector('#chk_'+p);
+      if(big) big.checked = e.target.checked;
+    });
+  });
+}
+
+// Request Notification permission
+async function ensureNotificationPermission(){
+  if (!('Notification' in window)) {
+    alert('This browser does not support Notifications.');
+    return false;
+  }
+  if (Notification.permission === 'granted') return true;
+  if (Notification.permission === 'denied'){
+    alert('You have blocked notifications. Please allow notifications in browser settings to receive reminders.');
+    return false;
+  }
+  const perm = await Notification.requestPermission();
+  return perm === 'granted';
+}
+
+// schedule a single notification (returns timeout id)
+function scheduleNotification(prayerName, dateObj){
+  if (!dateObj) return null;
+  const now = new Date();
+  const delay = dateObj.getTime() - now.getTime();
+  if (delay <= 0) return null;
+  const id = setTimeout(() => {
+    // show notification
+    try {
+      const title = `Prayer Reminder: ${prayerName}`;
+      const body = `${prayerName} time — ${dateObj.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}`;
+      new Notification(title, { body });
+      setStatus(`${prayerName} notification sent`);
+    } catch(e){
+      console.error('Notification failed', e);
+    }
+  }, delay);
+  return id;
+}
+
+function clearScheduled(){
+  for(const id of scheduledTimers) clearTimeout(id);
+  scheduledTimers = [];
+}
+
+// compute today's times given lat/lon
+function computePrayerTimesForDate(date, lat, lon){
+  // date: Date object (local date)
+  // returns map of prayer name -> Date object local
+  const d0 = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0); // local midnight
+  // approximate: Fajr angle -18, Isha angle -17 (common)
+  const fajrAngle = -18;
+  const ishaAngle = -17;
+  const sunrise = computeTimeForAngle(d0, lat, lon, 0);
+  const fajr = computeTimeForAngle(d0, lat, lon, fajrAngle);
+  const isha = computeTimeForAngle(d0, lat, lon, ishaAngle);
+  const dhuhr = computeDhuhr(d0, lon);
+  const asr = computeAsr(d0, lat, lon, 1); // standard (Shafi'i) factor=1
+  const maghrib = (sunrise && dhuhr && asr) ? computeTimeForAngle(d0, lat, lon, 0) : null; // actually sunset is computeTimeForAngle(angle 0) but computeTimeForAngle returns either sunrise or sunset depending sign; we'll compute sunset separately:
+  // compute sunset directly (afternoon)
+  const sunset = (function(){ // compute sunset by forcing isSunset true in computeTimeForAngle: call computeTimeForAngle but trick angle positive -> it treats as sunset
+    return computeTimeForAngle(d0, lat, lon, 0);
+  })();
+
+  // Overwrite maghrib with sunset
+  const times = {
+    Fajr: fajr,
+    Sunrise: sunrise,
+    Dhuhr: dhuhr,
+    Asr: asr,
+    Maghrib: sunset,
+    Isha: isha
+  };
+  return times;
+}
+
+// UI and interactions
+document.getElementById('getLocationBtn').addEventListener('click', ()=>{
+  setStatus('Getting location...');
+  if (!('geolocation' in navigator)) {
+    alert('Geolocation not supported by this browser.');
+    setStatus('geolocation not supported');
+    return;
+  }
+  navigator.geolocation.getCurrentPosition(async (pos)=>{
+    const lat = pos.coords.latitude;
+    const lon = pos.coords.longitude;
+    setStatus(`Location: ${lat.toFixed(4)}, ${lon.toFixed(4)} — calculating times...`);
+    const today = new Date();
+    const times = computePrayerTimesForDate(today, lat, lon);
+    showTimes(times);
+    setStatus('Times calculated. You can enable notifications.');
+    // store calculated times for scheduler
+    window._prayerTimes = times;
+  }, (err)=>{
+    console.error(err);
+    alert('Unable to get location: ' + (err.message || 'error'));
+    setStatus('location failed');
+  }, { enableHighAccuracy: true, maximumAge: 600000, timeout: 20000 });
+});
+
+document.getElementById('enableNotificationsBtn').addEventListener('click', async ()=>{
+  setStatus('Requesting notification permission...');
+  const ok = await ensureNotificationPermission();
+  if (ok) {
+    setStatus('Notifications enabled (permission granted).');
+    // If we already have times and user wants notifications auto-schedule, do nothing until they press schedule
+  } else {
+    setStatus('Notifications blocked or unavailable.');
+  }
+});
+
+document.getElementById('scheduleAllBtn').addEventListener('click', async ()=>{
+  if (!window._prayerTimes){
+    alert('Please get your location and calculate prayer times first.');
+    return;
+  }
+  const ok = await ensureNotificationPermission();
+  if (!ok) {
+    setStatus('Notification permission not granted.');
+    return;
+  }
+  clearScheduled();
+  const now = new Date();
+  let scheduledCount = 0;
+  for (const p of prayers){
+    if (!chosen[p]) continue;
+    const t = window._prayerTimes[p];
+    if (!t) continue;
+    // if time already passed today, skip (could schedule for tomorrow -- optional)
+    if (t.getTime() <= now.getTime()) continue;
+    const id = scheduleNotification(p, t);
+    if (id) { scheduledTimers.push(id); scheduledCount++; }
+  }
+  setStatus(`Scheduled ${scheduledCount} notifications for today.`);
+  if (scheduledCount === 0) {
+    alert('No remaining prayer times to schedule for today (they may have already passed). You can re-run tomorrow.');
+  } else {
+    alert(`Scheduled ${scheduledCount} notifications. Keep this page open (or in a background tab) to receive them.`);
+  }
+});
+
+// quick auto-run: if user loads, try to compute times automatically if permission for geolocation exists
+// (not forcing permission popups)
+if (navigator.permissions){
+  navigator.permissions.query({name:'geolocation'}).then(p=>{
+    if (p.state === 'granted'){
+      document.getElementById('getLocationBtn').click();
+    }
+  }).catch(()=>{/*ignore*/});
+}
+
+// make sure we clear timers on page unload to avoid leaks
+window.addEventListener('beforeunload', ()=>{ clearScheduled(); });
+
+// optional: allow scheduling for tomorrow's early fajr if today's passed - left as exercise for deployers.
+
+</script>
+</body>
+  </html>
